@@ -69,4 +69,14 @@ dependencies {
     implementation(libs.generativeai)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.porcupine.android)
+
+    // CameraX для работы с камерой в фоне
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+
+    // Google ML Kit для распознавания лиц
+    implementation(libs.face.detection)
+    implementation("com.google.mlkit:face-detection:16.1.6")
+    implementation("androidx.camera:camera-view:1.3.1")
 }

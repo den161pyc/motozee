@@ -280,3 +280,8 @@ private fun AibiSunAnimation() {
         drawCircle(color = flareColors[3], radius = w * 0.35f, center = Offset(w * 0.1f, h * 0.9f))
     }
 }
+
+// Вспомогательная функция для генерации случайных Float в заданном диапазоне
+fun Random.nextFloat(from: Float, until: Float): Float {
+    return from + this.nextFloat() * (until - from)
+}

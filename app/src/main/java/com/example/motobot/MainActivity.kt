@@ -42,6 +42,21 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.content.Context
 import kotlin.math.sqrt
+import androidx.camera.core.CameraSelector
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import com.example.motobot.ui.theme.MotoBotTheme
+import androidx.camera.view.LifecycleCameraController
+import androidx.camera.view.CameraController
+import androidx.compose.foundation.background
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.runtime.remember
 
 enum class WeatherState {
     NONE, RAIN, SNOW, SUN, CLOUDY
@@ -61,6 +76,36 @@ class BotViewModel : ViewModel() {
     // Переменная для хранения физического смещения глаз
     private val _isShaking = MutableStateFlow(false)
     val isShaking: StateFlow<Boolean> = _isShaking.asStateFlow()
+
+    // --- ЗРЕНИЕ (Слежение за лицом) ---
+    private val _isFaceVisible = MutableStateFlow(false)
+    val isFaceVisible: StateFlow<Boolean> = _isFaceVisible.asStateFlow()
+
+    private val _faceOffsetX = MutableStateFlow(0f)
+    val faceOffsetX: StateFlow<Float> = _faceOffsetX.asStateFlow()
+
+    private val _faceOffsetY = MutableStateFlow(0f)
+    val faceOffsetY: StateFlow<Float> = _faceOffsetY.asStateFlow()
+
+    fun updateFaceTracking(isVisible: Boolean, x: Float, y: Float) {
+        // Проверяем, находится ли бот в режиме прослушивания
+        // ВНИМАНИЕ: Замени 'BotState.LISTENING' на твой реальный стейт!
+        if (botState.value == BotState.LISTENING) {
+            // Бот слушает: применяем смещение зрачков
+            if (isVisible) {
+                _faceOffsetX.value = x
+                _faceOffsetY.value = y
+            } else {
+                // Лицо потерялось - возвращаем глаза в центр
+                _faceOffsetX.value = 0f
+                _faceOffsetY.value = 0f
+            }
+        } else {
+            // Бот НЕ слушает (спит, говорит и т.д.): жестко держим зрачки по центру
+            _faceOffsetX.value = 0f
+            _faceOffsetY.value = 0f
+        }
+    }
 
     fun setShaking(shaking: Boolean) {
         _isShaking.value = shaking
@@ -148,6 +193,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener, SensorEve
     private var isShaking = false
     private var lastShakeTime = 0L
 
+    private lateinit var cameraExecutor: ExecutorService
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -183,74 +230,139 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener, SensorEve
             initPorcupine() // Запускаем фоновое прослушивание, если есть права
         }
 
-        setContent {
-            val state by viewModel.botState.collectAsState()
-            val text by viewModel.spokenText.collectAsState()
-            val weather by viewModel.weatherState.collectAsState()
-            val isShaking by viewModel.isShaking.collectAsState()
+        cameraExecutor = Executors.newSingleThreadExecutor()
 
-            BotScreen(
-                state = state,
-                weatherState = weather, // 2. Передаем погоду в экран
-                text = text,
-                isShaking = isShaking,
-                onClick = {
-                    if (!isListening && state == BotState.IDLE) {
-                        startGoogleRecognizer(viewModel) // Включаем по клику
+        // Запрашиваем разрешение на камеру
+        val requestCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted: Boolean ->
+            if (isGranted) {
+                //startCamera() // Если разрешили - запускаем!
+            } else {
+                Toast.makeText(this, "Нужна камера для слежения взглядом!", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // Проверяем, есть ли уже разрешение
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            //startCamera()
+        } else {
+            requestCameraPermission.launch(Manifest.permission.CAMERA)
+        }
+
+        setContent {
+            MotoBotTheme {
+                val state by viewModel.botState.collectAsState()
+                val text by viewModel.spokenText.collectAsState()
+                val weather by viewModel.weatherState.collectAsState()
+                val isShaking by viewModel.isShaking.collectAsState()
+                val faceOffsetX by viewModel.faceOffsetX.collectAsState()
+                val faceOffsetY by viewModel.faceOffsetY.collectAsState()
+
+// 1. ПОДГОТАВЛИВАЕМ УМНЫЙ КОНТРОЛЛЕР КАМЕРЫ
+                val context = LocalContext.current
+                val lifecycleOwner = LocalLifecycleOwner.current
+                val cameraController = remember {
+                    LifecycleCameraController(context).apply {
+                        // Просто включаем Анализ кадров (Экран включится сам)
+                        setEnabledUseCases(CameraController.IMAGE_ANALYSIS)
+                        cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
+
+                        // Наш зрительный нерв работает в штатном режиме
+                        setImageAnalysisAnalyzer(
+                            cameraExecutor,
+                            FaceTrackingAnalyzer { isVisible, x, y ->
+                                viewModel.updateFaceTracking(isVisible, x, y)
+                            }
+                        )
                     }
-                },
-                onDoubleTap = {
-                    // Твой код для головокружения (оставляем без изменений)
-                    if (!isListening) {
-                        lifecycleScope.launch {
-                            viewModel.setState(BotState.DIZZY)
-                            viewModel.setSpokenText("Ой! За что?")
-                            tts.speak(
-                                "Ой! За что?",
-                                TextToSpeech.QUEUE_FLUSH,
-                                null,
-                                "MOTO_RESPONSE"
-                            )
-                        }
-                    }
-                },
-                onPet = {
-                    // Твой код для поглаживания (оставляем без изменений)
-                    if (!isListening) {
-                        lifecycleScope.launch {
-                            viewModel.setState(BotState.LOVE)
-                            viewModel.setSpokenText("Мррр... мррр...")
-                            try {
-                                val mediaPlayer = MediaPlayer.create(this@MainActivity, R.raw.purr)
-                                mediaPlayer.start()
-                                mediaPlayer.setOnCompletionListener { mp: MediaPlayer ->
-                                    mp.release()
-                                    if (viewModel.botState.value == BotState.LOVE) {
-                                        viewModel.setState(BotState.IDLE)
-                                        viewModel.setSpokenText("")
-                                    }
-                                }
-                            } catch (e: Exception) {
+                }
+
+                // 1. УБИРАЕМ ЧЕРНЫЙ ФОН
+                Box(modifier = Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {
+
+                    // 1. Камера-шпион (работает на полном экране под интерфейсом)
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            PreviewView(ctx).apply {
+                                implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+                                controller = cameraController
+                                cameraController.bindToLifecycle(lifecycleOwner)
                             }
                         }
-                    }
-                },
-                onSettingsClick = {
-                    // ИСПРАВЛЕННЫЙ ТЕСТ: Переключаем погоду по кругу с учетом CLOUDY
-                    val nextWeather = when (weather) {
-                        WeatherState.NONE -> WeatherState.RAIN
-                        WeatherState.RAIN -> WeatherState.SNOW
-                        WeatherState.SNOW -> WeatherState.SUN
-                        WeatherState.SUN -> WeatherState.CLOUDY // Солнце меняем на облака
-                        WeatherState.CLOUDY -> WeatherState.NONE // Облака выключают погоду
-                    }
-                    viewModel.setWeather(nextWeather)
-                    Toast.makeText(this@MainActivity, "Погода: $nextWeather", Toast.LENGTH_SHORT)
-                        .show()
+                    )
+
+                    BotScreen(
+                        state = state,
+                        weatherState = weather, // 2. Передаем погоду в экран
+                        text = text,
+                        isShaking = isShaking,
+                        faceOffsetX = faceOffsetX, // <--- НОВОЕ
+                        faceOffsetY = faceOffsetY, // <--- НОВОЕ
+                        onClick = {
+                            if (!isListening && state == BotState.IDLE) {
+                                startGoogleRecognizer(viewModel) // Включаем по клику
+                            }
+                        },
+                        onDoubleTap = {
+                            // Твой код для головокружения (оставляем без изменений)
+                            if (!isListening) {
+                                lifecycleScope.launch {
+                                    viewModel.setState(BotState.DIZZY)
+                                    viewModel.setSpokenText("Ой! За что?")
+                                    tts.speak(
+                                        "Ой! За что?",
+                                        TextToSpeech.QUEUE_FLUSH,
+                                        null,
+                                        "MOTO_RESPONSE"
+                                    )
+                                }
+                            }
+                        },
+                        onPet = {
+                            // Твой код для поглаживания (оставляем без изменений)
+                            if (!isListening) {
+                                lifecycleScope.launch {
+                                    viewModel.setState(BotState.LOVE)
+                                    viewModel.setSpokenText("Мррр... мррр...")
+                                    try {
+                                        val mediaPlayer =
+                                            MediaPlayer.create(this@MainActivity, R.raw.purr)
+                                        mediaPlayer.start()
+                                        mediaPlayer.setOnCompletionListener { mp: MediaPlayer ->
+                                            mp.release()
+                                            if (viewModel.botState.value == BotState.LOVE) {
+                                                viewModel.setState(BotState.IDLE)
+                                                viewModel.setSpokenText("")
+                                            }
+                                        }
+                                    } catch (e: Exception) {
+                                    }
+                                }
+                            }
+                        },
+                        onSettingsClick = {
+                            // ИСПРАВЛЕННЫЙ ТЕСТ: Переключаем погоду по кругу с учетом CLOUDY
+                            val nextWeather = when (weather) {
+                                WeatherState.NONE -> WeatherState.RAIN
+                                WeatherState.RAIN -> WeatherState.SNOW
+                                WeatherState.SNOW -> WeatherState.SUN
+                                WeatherState.SUN -> WeatherState.CLOUDY // Солнце меняем на облака
+                                WeatherState.CLOUDY -> WeatherState.NONE // Облака выключают погоду
+                            }
+                            viewModel.setWeather(nextWeather)
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Погода: $nextWeather",
+                                Toast.LENGTH_SHORT
+                            )
+                                .show()
+                        }
+                    )
                 }
-            )
+            }
         }
     }
+
 
     // Инициализация Picovoice
 // Инициализация Picovoice с подробными логами
@@ -464,6 +576,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener, SensorEve
     override fun onDestroy() {
         tts.shutdown()
         speechRecognizer.destroy()
+        cameraExecutor.shutdown()
         try {
             porcupineManager?.delete()
         } catch (e: Exception) {
